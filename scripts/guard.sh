@@ -225,6 +225,67 @@ _glog "=== run start  tiers:$tiers  repo:$(cd "$HERE/.." 2>/dev/null && pwd)"
 # was killed. A runner started inside a check sets its own mark and sweeps its own children.
 GUARD_RUN_TOKEN="guard-run-$$-${RANDOM}${RANDOM}"; export GUARD_RUN_TOKEN
 
+# THE SWEEP: anything still carrying this run's mark outlived its check, so it is stopped and named.
+# The runner carries the mark too and is skipped. Measured 2026-10-05: one grep over /proc, 68ms, and
+# it found and stopped both `timeout` and its child where the review's group-led orphan had escaped.
+# ponytail: a Windows program a check starts in the background shows no environment under /proc, so
+# it is not found here. Upgrade path: a Windows job object that the runner's checks start inside.
+guard_sweep() {
+  _swept=1; _left=""
+  for _f in $(grep -l -a "GUARD_RUN_TOKEN=$GUARD_RUN_TOKEN" /proc/[0-9]*/environ 2>/dev/null); do
+    _p="${_f#/proc/}"; _p="${_p%/environ}"
+    [ "$_p" = "$$" ] && continue
+    [ -r "/proc/$_p/cmdline" ] || continue
+    kill -KILL "$_p" 2>/dev/null && _left="$_left $_p"
+  done
+  [ -n "$_left" ] && printf '\n  (a check left process(es) running past its end; stopped:%s)\n' "$_left"
+  return 0
+}
+
+# EACH RUN KEEPS ITS TEMP FILES IN A FOLDER OF ITS OWN AND REMOVES IT AT THE END (2026-11-28, his pick
+# "Fix it now"). Checks that never cleaned up left temp folders behind on every commit: 58,968 from
+# two repos' tests by that day, and about 35 from the rest in one day's 82 runs. Every program a check
+# starts finds the temp folder through TMPDIR, TEMP or TMP, so pointing all three here also covers a
+# check written later. A path written out by hand, such as /tmp/x, still lands in the shared folder.
+# TSX'S CACHE IS LINKED, NOT STARTED EMPTY: tsx keeps its compiled files in the temp folder, and an
+# empty one made each command it started 1.1-1.2s slower (tokenizer-tool, 2026-11-28). Removing the
+# run folder removes the link and never the cache it points at, measured in bash, Node and Python.
+# ponytail: another tool's cache in the temp folder starts empty in each run, which costs time and
+# never a result. Upgrade path: link it beside tsx's.
+# A FORCED STOP SKIPS THE CLEANUP, because nothing runs after SIGKILL. A nightly run removes any run
+# folder a day old, so such a folder lasts two days at most; a commit run skips that 50ms scan.
+guard_end() {
+  [ -n "${_swept:-}" ] || guard_sweep
+  [ -n "$GUARD_RUN_TMP" ] || return 0
+  rm -rf -- "$GUARD_RUN_TMP" 2>/dev/null
+  [ -e "$GUARD_RUN_TMP" ] && printf '  (could not remove this run'\''s temp folder %s; something still holds it open)\n' "$GUARD_RUN_TMP"
+  return 0
+}
+if GUARD_RUN_TMP="$(mktemp -d -t guard-run.XXXXXX 2>/dev/null)"; then
+  _real="${GUARD_RUN_TMP%/*}"; _win="$GUARD_RUN_TMP"
+  case "$OSTYPE" in
+    msys*|cygwin*)
+      _tsx="tsx-${USERNAME:-}"
+      # TEMP and TMP keep the C:\ form Windows gives them, as before; TMPDIR keeps the /c/ form.
+      [[ "$GUARD_RUN_TMP" =~ ^/([a-zA-Z])/(.*)$ ]] && _win="${BASH_REMATCH[1]^^}:\\${BASH_REMATCH[2]//\//\\}" ;;
+    *) _tsx="tsx-$EUID" ;;
+  esac
+  if [ -d "$_real/$_tsx" ] && ! MSYS=winsymlinks:nativestrict ln -s "$_real/$_tsx" "$GUARD_RUN_TMP/$_tsx" 2>/dev/null; then
+    printf '  (could not link the tsx cache into this run'\''s temp folder, so each tsx start runs about 1s slower)\n'
+  fi
+  export TMPDIR="$GUARD_RUN_TMP" TEMP="$_win" TMP="$_win"
+  # A stop arrives as TERM, INT or HUP, and bash runs its EXIT trap after one only when that one is trapped.
+  trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP; trap guard_end EXIT
+  if [ "$tiers" != fast ]; then
+    for _d in "$_real"/guard-run.??????; do
+      [ -d "$_d" ] && [ ! -L "$_d" ] && [ -n "$(find "$_d" -maxdepth 0 -mmin +1440 2>/dev/null)" ] && rm -rf -- "$_d"
+    done
+  fi
+else
+  GUARD_RUN_TMP=''
+  printf '  (could not make a temp folder for this run, so its checks write into the shared one)\n'
+fi
+
 # --- AT COMMIT, A FAST TEST RUNS WHEN THE COMMIT TOUCHES WHAT IT COVERS (2026-10-06) -------------
 # WHY. Every fix adds a test, and every fast test ran before every commit, so the commit wait grew
 # with the history rather than with the change: claude-home's fast tier was cut to 32 tests on 10-01
@@ -240,6 +301,10 @@ GUARD_RUN_TOKEN="guard-run-$$-${RANDOM}${RANDOM}"; export GUARD_RUN_TOKEN
 # nobody has described is never skipped. Without GUARD_SCOPE (a hand run, the nightly run) every
 # test runs, and the nightly runner runs this fast tier every night, so a skipped test is never
 # more than a day from running.
+# WHAT A COVERS LINE NAMES (the operator's pick, 2026-11-18). Never a folder the build writes: a night
+# that rebuilds and commits stages that folder, so the test would run on the night's commit, where
+# another window's unsaved edit could fail the night. A test that runs at commit reads each file as
+# the commit will record it (`git cat-file --batch` over `:path`), not as the working tree holds it.
 # Builtins only: a `head` per test would cost ~40ms each on this machine.
 _sel_on=0; declare -a _sel_staged=(); skipped=0
 if [ "${GUARD_SCOPE:-}" = staged ]; then
@@ -409,19 +474,8 @@ touching only the files on the others would skip it. Put every glob on one COVER
   [ "$tier_ran" -eq 0 ] && [ "$tier" != quarantine ] && empty="$empty $tier"
 done
 
-# THE SWEEP: anything still carrying this run's mark outlived its check, so it is stopped and named.
-# The runner carries the mark too and is skipped. Measured 2026-10-05: one grep over /proc, 68ms, and
-# it found and stopped both `timeout` and its child where the review's group-led orphan had escaped.
-# ponytail: a Windows program a check starts in the background shows no environment under /proc, so
-# it is not found here. Upgrade path: a Windows job object that the runner's checks start inside.
-_left=""
-for _f in $(grep -l -a "GUARD_RUN_TOKEN=$GUARD_RUN_TOKEN" /proc/[0-9]*/environ 2>/dev/null); do
-  _p="${_f#/proc/}"; _p="${_p%/environ}"
-  [ "$_p" = "$$" ] && continue
-  [ -r "/proc/$_p/cmdline" ] || continue
-  kill -KILL "$_p" 2>/dev/null && _left="$_left $_p"
-done
-[ -n "$_left" ] && printf '\n  (a check left process(es) running past its end; stopped:%s)\n' "$_left"
+# The sweep is defined beside the run's mark, so a stopped run's exit can run it too.
+guard_sweep
 
 printf '\n%d test(s) run, %d passed, %d failed, %dms total.\n' "$ran" "$pass" "$fail" "$total"
 [ "$skipped" -gt 0 ] && printf '%d fast test(s) skipped: they cover nothing this commit stages, and the nightly run runs them.\n' "$skipped"
