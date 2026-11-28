@@ -250,8 +250,12 @@ guard_sweep() {
 # TSX'S CACHE IS LINKED, NOT STARTED EMPTY: tsx keeps its compiled files in the temp folder, and an
 # empty one made each command it started 1.1-1.2s slower (tokenizer-tool, 2026-11-28). Removing the
 # run folder removes the link and never the cache it points at, measured in bash, Node and Python.
-# ponytail: another tool's cache in the temp folder starts empty in each run, which costs time and
-# never a result. Upgrade path: link it beside tsx's.
+# A REPO NAMES ANY OTHER SHARED FOLDER ITS CHECKS READ in scripts/guards/shared-temp-folders.txt, one
+# folder name a line, and each is linked the same way. The setup folder's list names the folder where
+# the coding assistant unpacks its bundled skills, because a check reading one found nothing in a
+# run's empty folder (2026-11-28).
+# ponytail: a shared folder a check reads and no list names starts empty in each run, so that check
+# fails at the commit. Upgrade path: add its name to the repo's list.
 # A FORCED STOP SKIPS THE CLEANUP, because nothing runs after SIGKILL. A nightly run removes any run
 # folder a day old, so such a folder lasts two days at most; a commit run skips that 50ms scan.
 guard_end() {
@@ -270,9 +274,18 @@ if GUARD_RUN_TMP="$(mktemp -d -t guard-run.XXXXXX 2>/dev/null)"; then
       [[ "$GUARD_RUN_TMP" =~ ^/([a-zA-Z])/(.*)$ ]] && _win="${BASH_REMATCH[1]^^}:\\${BASH_REMATCH[2]//\//\\}" ;;
     *) _tsx="tsx-$EUID" ;;
   esac
-  if [ -d "$_real/$_tsx" ] && ! MSYS=winsymlinks:nativestrict ln -s "$_real/$_tsx" "$GUARD_RUN_TMP/$_tsx" 2>/dev/null; then
-    printf '  (could not link the tsx cache into this run'\''s temp folder, so each tsx start runs about 1s slower)\n'
+  _shared=("$_tsx")
+  if [ -f "$HERE/guards/shared-temp-folders.txt" ]; then
+    while IFS= read -r _n || [ -n "$_n" ]; do
+      _n="${_n%$'\r'}"
+      case "$_n" in ''|'#'*|*/*|*\\*|.|..) ;; *) _shared+=("$_n") ;; esac
+    done < "$HERE/guards/shared-temp-folders.txt"
   fi
+  for _sh in "${_shared[@]}"; do
+    if [ -d "$_real/$_sh" ] && ! MSYS=winsymlinks:nativestrict ln -s "$_real/$_sh" "$GUARD_RUN_TMP/$_sh" 2>/dev/null; then
+      printf '  (could not link %s from the shared temp folder into this run'\''s, so a check reading it finds nothing there)\n' "$_sh"
+    fi
+  done
   export TMPDIR="$GUARD_RUN_TMP" TEMP="$_win" TMP="$_win"
   # A stop arrives as TERM, INT or HUP, and bash runs its EXIT trap after one only when that one is trapped.
   trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP; trap guard_end EXIT
